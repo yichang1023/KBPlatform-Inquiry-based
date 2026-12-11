@@ -176,9 +176,51 @@
     var s = readJSON('session', null);
     return s ? { id: s.account, role: s.role } : { id: '(未登入)', role: '' };
   }
+  /* ---------- 裝置與網路線索(幫助日後查「是誰」) ----------
+   * 瀏覽器讀不到網卡(MAC),所以用兩樣替代:
+   *  1) 裝置代號:這個瀏覽器第一次開啟時產生的隨機代號,存在本機;同一台電腦同一個瀏覽器,不管登入哪個帳號都一樣
+   *  2) 網路網段:由伺服器 /api/whoami 回報,已遮掉最後一段(例如 140.112.5.x),不存完整 IP
+   * 另外記瀏覽器/系統/螢幕寬的簡短摘要。這些只是線索:換瀏覽器、無痕視窗或清除瀏覽資料就會換代號。 */
+  function deviceId() {
+    var d = rawGet('device');
+    if (!d || !/^D[0-9a-z]{8,16}$/.test(d)) { d = 'D' + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4); rawSet('device', d); }
+    return d;
+  }
+  function uaSummary() {
+    try {
+      var u = (global.navigator && global.navigator.userAgent) || '', b = '其他', o = '';
+      if (/Edg\//.test(u)) b = 'Edge'; else if (/OPR\/|Opera/.test(u)) b = 'Opera'; else if (/Firefox\//.test(u)) b = 'Firefox';
+      else if (/Chrome\//.test(u) || /CriOS/.test(u)) b = 'Chrome'; else if (/Safari\//.test(u)) b = 'Safari';
+      if (/Windows/.test(u)) o = 'Windows'; else if (/Android/.test(u)) o = 'Android'; else if (/iPhone|iPad|iPod/.test(u)) o = 'iOS'; else if (/Mac OS X|Macintosh/.test(u)) o = 'Mac'; else if (/CrOS/.test(u)) o = 'ChromeOS'; else if (/Linux/.test(u)) o = 'Linux';
+      var w = global.screen ? (global.screen.width || 0) : 0, h = global.screen ? (global.screen.height || 0) : 0;
+      return b + '/' + o + (w ? '/' + w + 'x' + h : '');
+    } catch (e) { return ''; }
+  }
+  var ipState = { v: '', done: false }, ipWaiters = [];
+  function fetchIp() {
+    try {
+      if (!global.fetch || !global.location || !/^https?:$/.test(global.location.protocol)) { ipState.done = true; return; }
+      var tm = setTimeout(function () { finishIp(''); }, 4000);
+      global.fetch('/api/whoami', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : {}; }).then(function (j) { clearTimeout(tm); finishIp(j && typeof j.ip === 'string' ? j.ip.slice(0, 45) : ''); }).catch(function () { clearTimeout(tm); finishIp(''); });
+    } catch (e) { ipState.done = true; }
+  }
+  function finishIp(v) {
+    if (ipState.done) return; ipState.v = v; ipState.done = true;
+    var q = ipWaiters; ipWaiters = [];
+    if (!v) return;
+    q.forEach(function (entry) { entry.ip = v; try { cloud && cloud.pushAudit && cloud.pushAudit(entry); } catch (e) {} });   // 網路網段晚到:補寫同一筆(同一個 _k)
+    if (q.length) writeJSON('audit', S.audit);
+  }
   function audit(action, target, detail, ok) {
     var a = actorInfo();
     var entry = { _k: nowISO() + '_' + Math.random().toString(36).slice(2, 6), t: nowISO(), actor: a.id, role: a.role, action: action, target: target || '', detail: detail || '', ok: ok !== false };
+    try {
+      entry.dev = deviceId();
+      if (action.indexOf('post.') !== 0) {   // 貼文太多,只記裝置代號;其他(登入、管理操作)再加上瀏覽器摘要與網段
+        entry.ua = uaSummary();
+        if (ipState.done) { if (ipState.v) entry.ip = ipState.v; } else if (action.indexOf('auth.') === 0 || action.indexOf('topic.') === 0) ipWaiters.push(entry);
+      }
+    } catch (e) {}
     S.audit.push(entry);
     if (S.audit.length > 5000) S.audit = S.audit.slice(-4000);
     writeJSON('audit', S.audit);
@@ -245,7 +287,7 @@
     var now = Date.now(); if (!force && now - (s.pw || 0) < PRES_EVERY) return;
     var last = Math.max(s.last || 0, s.since || 0);
     if (!ended) { s.pw = now; sessionWrite(s); }
-    try { cloud.pushAudit({ _k: 'ses_' + s.sid, t: new Date(s.since).toISOString(), actor: s.account, role: s.role, action: 'session', target: s.sid, detail: '', ok: true, last: new Date(last).toISOString(), pages: s.pages || {}, end: ended || '' }); } catch (e) {}
+    try { cloud.pushAudit({ _k: 'ses_' + s.sid, t: new Date(s.since).toISOString(), actor: s.account, role: s.role, action: 'session', target: s.sid, detail: '', ok: true, last: new Date(last).toISOString(), pages: s.pages || {}, end: ended || '', dev: deviceId(), ip: ipState.v || '' }); } catch (e) {}
   }
   var pageNoted = false;
   function presenceNote() {   // 這一頁載入時:記一次「進入了這個頁面」
@@ -675,7 +717,19 @@
     get: function () { return { topics: S.topics, nodes: S.nodes, trash: S.trash }; },
     save: function (c) {
       var keys = [];
-      if (c.topics) { S.topics = c.topics; keys.push('topics'); }
+      if (c.topics) {
+        // 討論區「消失」要留下紀錄:以前刪除討論區、或舊畫面存檔時把別人新開的討論區蓋掉,都沒有任何稽核。
+        try {
+          var newIds = {}; c.topics.forEach(function (t) { newIds[t.id] = 1; });
+          var tr = c.trash || S.trash || [];
+          S.topics.forEach(function (t) {
+            if (newIds[t.id]) return;
+            var inTrash = tr.some(function (x) { return x && x.type === 'topic' && x.data && x.data.id === t.id; });
+            audit('topic.remove', t.id, String(t.name || '').slice(0, 40) + ' | ' + (inTrash ? '已進回收桶' : '沒有進回收桶') + ' | 頁面:' + pageName());
+          });
+        } catch (e) {}
+        S.topics = c.topics; keys.push('topics');
+      }
       if (c.nodes) { S.nodes = c.nodes; keys.push('nodes'); }
       if (c.trash) { S.trash = c.trash; keys.push('trash'); }
       persist(keys);
@@ -950,5 +1004,6 @@
     },
     _sha256: sha256, _isStaff: isStaffRole, _presence: { note: function () { presenceNote(); }, send: function (force) { var s = sessionRead(); if (s) presenceSend(s, !!force); }, pageName: pageName }
   };
+  fetchIp();
   try { if (typeof document !== 'undefined' && document.addEventListener) { if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', presenceNote); else setTimeout(presenceNote, 0); } } catch (e) {}
 })(typeof window !== 'undefined' ? window : globalThis);
